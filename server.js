@@ -100,6 +100,36 @@ async function sendPushToUsers(userIds, title, body, data = {}) {
 
 const app = express();
 const PORT = process.env.PORT || 3001;
+// Railway sits in front of the app, so req.ip comes from X-Forwarded-For (one hop).
+app.set("trust proxy", 1);
+
+// ─────────────────────────────────────────────────────────────────────────────
+// SIGN-IN LIMITS — stop password guessing and sign-up spam. Kept in memory:
+// a restart clears them, which is fine for this purpose.
+// ─────────────────────────────────────────────────────────────────────────────
+const limitBuckets = new Map();
+function hit(key, max, windowMs) {
+  const now = Date.now();
+  if (limitBuckets.size > 20000) for (const [k, v] of limitBuckets) if (now > v.until) limitBuckets.delete(k);
+  let b = limitBuckets.get(key);
+  if (!b || now > b.until) { b = { n: 0, until: now + windowMs }; limitBuckets.set(key, b); }
+  b.n++;
+  return b.n > max ? Math.ceil((b.until - now) / 60000) : 0;
+}
+function limit(name, max, windowMs, byEmail = false) {
+  return (req, res, next) => {
+    const email = byEmail ? String(req.body?.email || "").toLowerCase().trim() : "";
+    const waitIp = hit(`${name}:ip:${req.ip}`, byEmail ? max * 5 : max, windowMs);
+    const waitEmail = email ? hit(`${name}:email:${email}`, max, windowMs) : 0;
+    const wait = Math.max(waitIp, waitEmail);
+    if (wait) return res.status(429).json({ error: `Too many attempts. Try again in ${wait} minute${wait === 1 ? "" : "s"}.` });
+    next();
+  };
+}
+const clearLimit = (name, req) => {
+  const email = String(req.body?.email || "").toLowerCase().trim();
+  limitBuckets.delete(`${name}:email:${email}`);
+};
 
 // ─────────────────────────────────────────────────────────────────────────────
 // EMAIL (Gmail SMTP via nodemailer)
@@ -274,7 +304,7 @@ function issueToken(user) {
   );
 }
 
-app.post("/auth/register", async (req, res) => {
+app.post("/auth/register", limit("register", 10, 60 * 60 * 1000), async (req, res) => {
   try {
     if (!SIGNUP_OPEN) {
       return res.status(403).json({ error: "New accounts are closed right now. Contact your coach for an invite." });
@@ -363,7 +393,7 @@ app.put("/me/marketing", requireAuth, async (req, res) => {
   }
 });
 
-app.post("/auth/login", async (req, res) => {
+app.post("/auth/login", limit("login", 10, 15 * 60 * 1000, true), async (req, res) => {
   try {
     const { email, password } = req.body || {};
     if (!email || !password) {
@@ -388,6 +418,7 @@ app.post("/auth/login", async (req, res) => {
     // the default is 30 days; coaches/admins get a shorter window because the
     // CMS is often on shared or desktop machines. Override with SESSION_DAYS
     // (athletes) / SESSION_DAYS_STAFF without a code change. (issueToken)
+    clearLimit("login", req);
     const token = issueToken(user);
 
     return res.json({
@@ -415,7 +446,7 @@ app.post("/auth/login", async (req, res) => {
 // ─────────────────────────────────────────────────────────────────────────────
 // PASSWORD RESET (self-serve) — emails a 6-digit code, valid for 15 minutes.
 // ─────────────────────────────────────────────────────────────────────────────
-app.post("/auth/forgot-password", async (req, res) => {
+app.post("/auth/forgot-password", limit("forgot", 5, 60 * 60 * 1000, true), async (req, res) => {
   try {
     const email = String(req.body?.email || "").toLowerCase().trim();
     // Always respond generically so the endpoint can't be used to test which
@@ -463,7 +494,7 @@ app.post("/auth/forgot-password", async (req, res) => {
   }
 });
 
-app.post("/auth/reset-password", async (req, res) => {
+app.post("/auth/reset-password", limit("reset", 10, 15 * 60 * 1000, true), async (req, res) => {
   try {
     const email = String(req.body?.email || "").toLowerCase().trim();
     const code = String(req.body?.code || "").replace(/\D/g, "");
@@ -5626,14 +5657,6 @@ app.get("/health", (req, res) => {
     emailEnabled: !!mailer,
   });
 });
-
-// ─────────────────────────────────────────────────────────────────────────────
-// FITNESS PACIFIC ROUTES — registered from a separate module (server-fp.js)
-// All FP-specific endpoints live under /fp/* and use the same pool + auth
-// helpers from this file.
-// ─────────────────────────────────────────────────────────────────────────────
-const registerFpRoutes = require("./server-fp.js");
-registerFpRoutes(app, { pool, requireAuth, requireCoach, requireAdmin });
 
 // ─────────────────────────────────────────────────────────────────────────────
 // START + AUTO TABLES
